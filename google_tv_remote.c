@@ -43,8 +43,8 @@
 
 #define PULSE_MS         60
 #define POWER_PULSE_MS   600
-#define HIGHLIGHT_MS     160
 #define MENU_ROWS        4
+#define HOLD_LOST_MS     600
 /* Epson shows "Power off?" after the first press and needs a second one. */
 #define EPSON_CONFIRM_MS 1500
 
@@ -59,6 +59,7 @@ typedef enum {
     ActionProjectorOff,
     ActionTvPower,
     ActionClose,
+    ActionExit,
     ActionCount,
 } Action;
 
@@ -73,15 +74,15 @@ static const char* const action_labels[ActionCount] = {
     "Projector off (IR)",
     "Google TV power",
     "Back to remote",
+    "Exit app",
 };
 
 typedef struct {
     bool connected;
     bool failed;
-    bool highlight;
     bool menu;
     uint8_t action;
-    InputKey last_key;
+    uint8_t held;
     const char* toast;
 } RemoteScreen;
 
@@ -93,7 +94,7 @@ typedef struct {
     FuriMutex* lock;
     FuriHalBleProfileBase* profile;
     RemoteScreen screen;
-    uint32_t highlight_until;
+    uint32_t held_seen[InputKeyMAX];
     uint32_t toast_until;
     bool beacon_ok;
     bool beacon_on;
@@ -219,38 +220,34 @@ static void remote_draw(Canvas* canvas, void* context) {
         canvas_draw_str(canvas, 2, 25, "Google TV > Settings >");
         canvas_draw_str(canvas, 2, 35, "Remotes & Accessories >");
         canvas_draw_str(canvas, 2, 45, "Pair; pick Control+name");
-        canvas_draw_str(canvas, 2, 55, "Hold OK: projector menu");
     } else {
-        const bool hl = screen.highlight;
-        remote_button(canvas, 23, 16, InputKeyUp, hl && screen.last_key == InputKeyUp);
-        remote_button(canvas, 2, 29, InputKeyLeft, hl && screen.last_key == InputKeyLeft);
-        remote_button(canvas, 23, 29, InputKeyOk, hl && screen.last_key == InputKeyOk);
-        remote_button(canvas, 44, 29, InputKeyRight, hl && screen.last_key == InputKeyRight);
-        remote_button(canvas, 23, 42, InputKeyDown, hl && screen.last_key == InputKeyDown);
+        remote_button(canvas, 23, 16, InputKeyUp, screen.held & (1 << InputKeyUp));
+        remote_button(canvas, 2, 29, InputKeyLeft, screen.held & (1 << InputKeyLeft));
+        remote_button(canvas, 23, 29, InputKeyOk, screen.held & (1 << InputKeyOk));
+        remote_button(canvas, 44, 29, InputKeyRight, screen.held & (1 << InputKeyRight));
+        remote_button(canvas, 23, 42, InputKeyDown, screen.held & (1 << InputKeyDown));
         canvas_draw_str(canvas, 69, 24, "OK: Select");
         canvas_draw_str(canvas, 69, 34, "Back: Back");
-        canvas_draw_str(canvas, 69, 45, "Hold OK:");
+        canvas_draw_str(canvas, 69, 45, "Hold Back:");
         canvas_draw_str(canvas, 69, 54, "Home, Vol...");
     }
 
-    const char* footer = screen.toast ? screen.toast :
-                         screen.menu  ? "</>: Vol  Back: close" :
-                                        "Hold Back: Exit app";
+    const char* footer = screen.toast      ? screen.toast :
+                         screen.menu       ? "</>: Vol  Back: close" :
+                         !screen.connected ? "Hold Back: projector menu" :
+                                             "Hold OK: long press";
     canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignBottom, footer);
 }
 
 static void remote_input(InputEvent* event, void* context) {
     Remote* app = context;
-    /* Every outgoing command is a full press/release pulse, so dropping an
-     * event when the queue is full can never leave a key held on the TV. */
-    if(event->type != InputTypeRelease) furi_message_queue_put(app->input, event, 0);
+    furi_message_queue_put(app->input, event, 0);
 }
 
 static void remote_bt_status(BtStatus status, void* context) {
     Remote* app = context;
     furi_mutex_acquire(app->lock, FuriWaitForever);
     app->screen.connected = status == BtStatusConnected;
-    app->screen.highlight = false;
     furi_mutex_release(app->lock);
     view_port_update(app->view_port);
 }
@@ -270,20 +267,75 @@ static bool remote_connected(Remote* app) {
     return connected && app->profile;
 }
 
-static bool remote_key(Remote* app, uint16_t code) {
-    if(!remote_connected(app)) return false;
-    bool sent = ble_profile_hid_kb_press(app->profile, code);
-    furi_delay_ms(PULSE_MS);
-    ble_profile_hid_kb_release_all(app->profile);
-    return sent;
+static void remote_report(Remote* app, InputKey key, bool down) {
+    uint16_t code;
+    switch(key) {
+    case InputKeyUp:
+        code = HID_KEYBOARD_UP_ARROW;
+        break;
+    case InputKeyDown:
+        code = HID_KEYBOARD_DOWN_ARROW;
+        break;
+    case InputKeyLeft:
+        code = HID_KEYBOARD_LEFT_ARROW;
+        break;
+    case InputKeyRight:
+        code = HID_KEYBOARD_RIGHT_ARROW;
+        break;
+    case InputKeyOk:
+        if(down) {
+            ble_profile_hid_consumer_key_press(app->profile, HID_CONSUMER_MENU_PICK);
+        } else {
+            ble_profile_hid_consumer_key_release(app->profile, HID_CONSUMER_MENU_PICK);
+        }
+        return;
+    default:
+        return;
+    }
+    if(down) {
+        ble_profile_hid_kb_press(app->profile, code);
+    } else {
+        ble_profile_hid_kb_release(app->profile, code);
+    }
+}
+
+static void remote_set_held(Remote* app, InputKey key, bool down) {
+    const uint8_t bit = 1 << key;
+    if(down == ((app->screen.held & bit) != 0)) return;
+    remote_report(app, key, down);
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    app->screen.held ^= bit;
+    furi_mutex_release(app->lock);
+    view_port_update(app->view_port);
+}
+
+static void remote_release_held(Remote* app) {
+    for(uint8_t key = 0; key < InputKeyMAX; key++) {
+        remote_set_held(app, (InputKey)key, false);
+    }
+}
+
+static void remote_check_held(Remote* app) {
+    if(!app->screen.held) return;
+    if(!remote_connected(app)) {
+        remote_release_held(app);
+        return;
+    }
+    const uint32_t now = furi_get_tick();
+    for(uint8_t key = 0; key < InputKeyMAX; key++) {
+        if(now - app->held_seen[key] >= furi_ms_to_ticks(HOLD_LOST_MS)) {
+            remote_set_held(app, (InputKey)key, false);
+        }
+    }
 }
 
 static bool remote_consumer(Remote* app, uint16_t code) {
     if(!remote_connected(app)) return false;
-    bool sent = ble_profile_hid_consumer_key_press(app->profile, code);
+    remote_release_held(app);
+    ble_profile_hid_consumer_key_press(app->profile, code);
     furi_delay_ms(code == HID_CONSUMER_POWER ? POWER_PULSE_MS : PULSE_MS);
     ble_profile_hid_consumer_key_release_all(app->profile);
-    return sent;
+    return true;
 }
 
 static void remote_projector_send(void) {
@@ -353,6 +405,7 @@ static bool action_keeps_menu(Action action) {
 }
 
 static void remote_set_menu(Remote* app, bool open) {
+    remote_release_held(app);
     furi_mutex_acquire(app->lock, FuriWaitForever);
     app->screen.menu = open;
     if(open) app->screen.action = 0;
@@ -373,7 +426,9 @@ static bool remote_handle_menu(Remote* app, const InputEvent* event, uint8_t act
     } else if(event->key == InputKeyBack && event->type == InputTypeShort) {
         remote_set_menu(app, false);
     } else if(event->key == InputKeyOk && event->type == InputTypeShort) {
-        if(action == ActionClose) {
+        if(action == ActionExit) {
+            return false;
+        } else if(action == ActionClose) {
             remote_set_menu(app, false);
         } else {
             if(!action_keeps_menu((Action)action)) remote_set_menu(app, false);
@@ -384,59 +439,30 @@ static bool remote_handle_menu(Remote* app, const InputEvent* event, uint8_t act
 }
 
 static bool remote_handle_input(Remote* app, const InputEvent* event) {
-    if(event->key == InputKeyBack && event->type == InputTypeLong) return false;
-
     furi_mutex_acquire(app->lock, FuriWaitForever);
     const bool menu = app->screen.menu;
     const uint8_t action = app->screen.action;
     furi_mutex_release(app->lock);
 
-    if(menu) return remote_handle_menu(app, event, action);
-
     /* The menu opens even when disconnected: projector power is infrared. */
-    if(event->key == InputKeyOk && event->type == InputTypeLong) {
+    if(event->key == InputKeyBack && event->type == InputTypeLong) {
+        if(menu) return false;
         remote_set_menu(app, true);
         return true;
     }
 
-    uint16_t code = 0;
-    bool consumer = false;
-    const bool pressish = event->type == InputTypePress || event->type == InputTypeRepeat;
-    if(pressish) {
-        switch(event->key) {
-        case InputKeyUp:
-            code = HID_KEYBOARD_UP_ARROW;
-            break;
-        case InputKeyDown:
-            code = HID_KEYBOARD_DOWN_ARROW;
-            break;
-        case InputKeyLeft:
-            code = HID_KEYBOARD_LEFT_ARROW;
-            break;
-        case InputKeyRight:
-            code = HID_KEYBOARD_RIGHT_ARROW;
-            break;
-        default:
-            break;
-        }
-    } else if(event->type == InputTypeShort) {
-        if(event->key == InputKeyOk) {
-            code = HID_KEYBOARD_RETURN;
-        } else if(event->key == InputKeyBack) {
-            code = HID_CONSUMER_AC_BACK;
-            consumer = true;
-        }
-    }
-    if(!code) return true;
+    if(menu) return remote_handle_menu(app, event, action);
 
-    const bool sent = consumer ? remote_consumer(app, code) : remote_key(app, code);
-    if(sent) {
-        furi_mutex_acquire(app->lock, FuriWaitForever);
-        app->screen.highlight = true;
-        app->screen.last_key = event->key;
-        app->highlight_until = furi_get_tick() + furi_ms_to_ticks(HIGHLIGHT_MS);
-        furi_mutex_release(app->lock);
-        view_port_update(app->view_port);
+    if(event->key == InputKeyBack) {
+        if(event->type == InputTypeShort) remote_consumer(app, HID_CONSUMER_AC_BACK);
+        return true;
+    }
+
+    app->held_seen[event->key] = furi_get_tick();
+    if(event->type == InputTypePress) {
+        if(remote_connected(app)) remote_set_held(app, event->key, true);
+    } else if(event->type == InputTypeRelease) {
+        remote_set_held(app, event->key, false);
     }
     return true;
 }
@@ -445,10 +471,6 @@ static void remote_expire(Remote* app) {
     const uint32_t now = furi_get_tick();
     bool changed = false;
     furi_mutex_acquire(app->lock, FuriWaitForever);
-    if(app->screen.highlight && (int32_t)(now - app->highlight_until) >= 0) {
-        app->screen.highlight = false;
-        changed = true;
-    }
     if(app->screen.toast && (int32_t)(now - app->toast_until) >= 0) {
         app->screen.toast = NULL;
         changed = true;
@@ -562,6 +584,8 @@ int32_t google_tv_remote_app(void* context) {
     while(running) {
         if(furi_message_queue_get(app->input, &event, furi_ms_to_ticks(50)) == FuriStatusOk) {
             running = remote_handle_input(app, &event);
+        } else {
+            remote_check_held(app);
         }
         remote_expire(app);
         remote_beacon_update(app);

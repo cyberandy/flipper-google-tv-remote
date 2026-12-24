@@ -28,11 +28,13 @@ By default the Flipper shows up as `Control <flipper name>`. To use another name
 
 | Flipper button | Action |
 | --- | --- |
-| Arrows | D-pad; hold to repeat |
-| OK | Select |
+| Arrows | D-pad, down on the TV for as long as you hold them |
+| OK | Select; hold for a long press |
 | Back | Back |
-| Hold OK | Actions menu |
-| Hold Back | Exit app |
+| Hold Back | Actions menu |
+| Hold Back in the menu | Exit app |
+
+Arrows and OK are sent as real key-down and key-up reports, so Android handles key repeat and long presses as it does with Google's own remote. Browsers with an on-screen cursor need this: their cursor speeds up only while an arrow stays down, and a long press of OK opens their scroll mode or cursor menu.
 
 Actions menu:
 
@@ -47,6 +49,7 @@ Actions menu:
 | Projector off (IR) | Epson power twice, 1.5 s apart, to answer the projector's "Power off?" prompt |
 | Google TV power | BLE HID consumer power |
 | Back to remote | Closes the menu |
+| Exit app | Closes the app |
 
 The projector actions work even when Bluetooth is not connected.
 
@@ -54,7 +57,8 @@ The projector actions work even when Bluetooth is not connected.
 
 | Google remote button | Flipper app |
 | --- | --- |
-| D-pad, select | Arrows, OK |
+| D-pad, select | Arrows, OK (consumer Menu Pick, which Android maps to `DPAD_CENTER`) |
+| Hold select | Hold OK |
 | Back, Home | Back, menu Home |
 | Assistant | menu Search / Assistant |
 | Mute, side volume | menu Mute, Volume, or Left/Right in the menu |
@@ -76,6 +80,7 @@ Tested on 26 September 2026 with a Flipper Zero on official firmware 1.4.3, a Ch
 | Pairing with the Chromecast, including the code confirmation | Works |
 | Automatic reconnect after restarting or updating the app | Works |
 | D-pad and select | Works |
+| Holding arrows to scroll and holding OK for scroll mode in a TV browser (24 December 2026, firmware 1.5.1) | Works |
 | Projector on and Projector off over infrared | Works |
 | Home, volume, mute, play/pause, search, Google TV power | Not yet confirmed |
 
