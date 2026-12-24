@@ -584,9 +584,8 @@ int32_t google_tv_remote_app(void* context) {
     while(running) {
         if(furi_message_queue_get(app->input, &event, furi_ms_to_ticks(50)) == FuriStatusOk) {
             running = remote_handle_input(app, &event);
-        } else {
-            remote_check_held(app);
         }
+        if(!furi_message_queue_get_count(app->input)) remote_check_held(app);
         remote_expire(app);
         remote_beacon_update(app);
     }
