@@ -9,21 +9,25 @@
 #include <furi_hal_usb_hid.h>
 #include <bt/bt_service/bt.h>
 #include <extra_profiles/hid_profile.h>
+#include <extra_services/hid_service.h>
 #include <gui/gui.h>
 #include <gui/view_port.h>
 #include <infrared_transmit.h>
 #include <input/input.h>
+#include <services/battery_service.h>
+#include <services/dev_info_service.h>
 #include <storage/storage.h>
+#include <usb_hid.h>
 
 #define TAG "GoogleTV"
 
-/* Same HID identity and bond store as the official Bluetooth Remote app, so an
- * existing pairing is reused. No keys are exported, erased or printed. */
-#define REMOTE_BOND_DIR  EXT_PATH("apps_data/hid_ble")
+/* Own Bluetooth address and pairing file, so that the TV can also stay paired
+ * with the official Bluetooth Remote app. */
+#define REMOTE_BOND_DIR  EXT_PATH("apps_data/google_tv_remote")
 #define REMOTE_BOND_PATH REMOTE_BOND_DIR "/.bt_hid.keys"
 
 /* Optional Bluetooth name override, one line of up to 16 characters.
- * Without it the Flipper advertises the stock "Control <flipper name>". */
+ * Without it the Flipper advertises "GTV <flipper name>". */
 #define REMOTE_NAME_PATH EXT_PATH("apps_data/google_tv_remote/name.txt")
 #define REMOTE_NAME_MAX  (FURI_HAL_VERSION_DEVICE_NAME_LENGTH - 2)
 #define AD_TYPE_NAME     0x09
@@ -40,6 +44,12 @@
  * The extra beacon re-advertises the same address with Appearance = keyboard. */
 #define GAP_APPEARANCE_HID_KEYBOARD 0x03C1
 #define HID_SERVICE_UUID            0x1812
+
+/* The firmware's HID service has three input reports. The second is the mouse,
+ * which this app does not use. */
+#define REPORT_KEYS     0
+#define REPORT_CONSUMER 2
+#define KEYS_MAX        6
 
 #define PULSE_MS         60
 #define POWER_PULSE_MS   600
@@ -100,7 +110,13 @@ typedef struct {
     bool beacon_on;
 } Remote;
 
+static const BleProfileHidParams remote_params = {
+    .device_name_prefix = "GTV",
+    .mac_xor = 0x0004,
+};
+
 static char remote_name[REMOTE_NAME_MAX + 1];
+static uint8_t remote_address[GAP_MAC_ADDR_SIZE];
 
 static void remote_name_load(Storage* storage) {
     File* file = storage_file_alloc(storage);
@@ -119,22 +135,105 @@ static void remote_name_load(Storage* storage) {
     storage_file_free(file);
 }
 
-/* Wraps the stock HID profile and only changes its advertised name. The HID
- * code tags its instance with ble_profile_hid, so its own checks still pass. */
+/* Same report layout as the stock HID profile, but only the arrows and media
+ * keys. With a letter key Android sees a full keyboard and restarts apps that
+ * do not handle one being connected. */
+static const uint8_t remote_report_map[] = {
+    HID_USAGE_PAGE(HID_PAGE_DESKTOP),
+    HID_USAGE(HID_DESKTOP_KEYBOARD),
+    HID_COLLECTION(HID_APPLICATION_COLLECTION),
+    HID_REPORT_ID(REPORT_KEYS + 1),
+    HID_REPORT_COUNT(2),
+    HID_REPORT_SIZE(8),
+    HID_INPUT(HID_IOF_CONSTANT | HID_IOF_VARIABLE | HID_IOF_ABSOLUTE),
+    HID_USAGE_PAGE(HID_DESKTOP_KEYPAD),
+    HID_LOGICAL_MINIMUM(HID_KEYBOARD_RIGHT_ARROW),
+    HID_LOGICAL_MAXIMUM(HID_KEYBOARD_UP_ARROW),
+    HID_USAGE_MINIMUM(HID_KEYBOARD_RIGHT_ARROW),
+    HID_USAGE_MAXIMUM(HID_KEYBOARD_UP_ARROW),
+    HID_REPORT_COUNT(KEYS_MAX),
+    HID_INPUT(HID_IOF_DATA | HID_IOF_ARRAY | HID_IOF_ABSOLUTE),
+    HID_END_COLLECTION,
+    HID_USAGE_PAGE(HID_PAGE_CONSUMER),
+    HID_USAGE(HID_CONSUMER_CONTROL),
+    HID_COLLECTION(HID_APPLICATION_COLLECTION),
+    HID_REPORT_ID(REPORT_CONSUMER + 1),
+    HID_LOGICAL_MINIMUM(0),
+    HID_RI_LOGICAL_MAXIMUM(16, 0x3FF),
+    HID_USAGE_MINIMUM(0),
+    HID_RI_USAGE_MAXIMUM(16, 0x3FF),
+    HID_REPORT_COUNT(1),
+    HID_REPORT_SIZE(16),
+    HID_INPUT(HID_IOF_DATA | HID_IOF_ARRAY | HID_IOF_ABSOLUTE),
+    HID_END_COLLECTION,
+};
+
+typedef struct {
+    FuriHalBleProfileBase base;
+    BleServiceBattery* battery;
+    BleServiceDevInfo* dev_info;
+    BleServiceHid* hid;
+    uint8_t keys[2 + KEYS_MAX];
+    uint16_t consumer;
+} RemoteProfile;
+
+static RemoteProfile remote_hid;
+
+static void remote_hid_key(uint8_t code, bool down) {
+    uint8_t* slot = memchr(&remote_hid.keys[2], down ? 0 : code, KEYS_MAX);
+    if(slot) *slot = down ? code : 0;
+    ble_svc_hid_update_input_report(
+        remote_hid.hid, REPORT_KEYS, remote_hid.keys, sizeof(remote_hid.keys));
+}
+
+static void remote_hid_consumer(uint16_t code) {
+    remote_hid.consumer = code;
+    ble_svc_hid_update_input_report(
+        remote_hid.hid,
+        REPORT_CONSUMER,
+        (uint8_t*)&remote_hid.consumer,
+        sizeof(remote_hid.consumer));
+}
+
+static void remote_hid_release_all(void) {
+    memset(remote_hid.keys, 0, sizeof(remote_hid.keys));
+    ble_svc_hid_update_input_report(
+        remote_hid.hid, REPORT_KEYS, remote_hid.keys, sizeof(remote_hid.keys));
+    remote_hid_consumer(0);
+}
+
+static const FuriHalBleProfileTemplate remote_profile;
+
 static FuriHalBleProfileBase* remote_profile_start(FuriHalBleProfileParams params) {
-    return ble_profile_hid->start(params);
+    UNUSED(params);
+    memset(&remote_hid, 0, sizeof(remote_hid));
+    remote_hid.base.config = &remote_profile;
+    remote_hid.battery = ble_svc_battery_start(true);
+    remote_hid.dev_info = ble_svc_dev_info_start();
+    remote_hid.hid = ble_svc_hid_start();
+    ble_svc_hid_update_report_map(remote_hid.hid, remote_report_map, sizeof(remote_report_map));
+    /* HID 1.1, no country code, remote wake, normally connectable */
+    uint8_t info[] = {0x01, 0x01, 0x00, 0x03};
+    ble_svc_hid_update_info(remote_hid.hid, info);
+    return &remote_hid.base;
 }
 
 static void remote_profile_stop(FuriHalBleProfileBase* profile) {
-    ble_profile_hid->stop(profile);
+    UNUSED(profile);
+    ble_svc_battery_stop(remote_hid.battery);
+    ble_svc_dev_info_stop(remote_hid.dev_info);
+    ble_svc_hid_stop(remote_hid.hid);
 }
 
 static void remote_profile_gap_config(GapConfig* config, FuriHalBleProfileParams params) {
     ble_profile_hid->get_gap_config(config, params);
+    memcpy(remote_address, config->mac_address, sizeof(remote_address));
     if(remote_name[0]) {
         memset(config->adv_name, 0, sizeof(config->adv_name));
         config->adv_name[0] = AD_TYPE_NAME;
         strlcpy(config->adv_name + 1, remote_name, sizeof(config->adv_name) - 1);
+    } else {
+        strlcpy(remote_name, config->adv_name + 1, sizeof(remote_name));
     }
 }
 
@@ -219,7 +318,7 @@ static void remote_draw(Canvas* canvas, void* context) {
     } else if(!screen.connected) {
         canvas_draw_str(canvas, 2, 25, "Google TV > Settings >");
         canvas_draw_str(canvas, 2, 35, "Remotes & Accessories >");
-        canvas_draw_str(canvas, 2, 45, "Pair; pick Control+name");
+        canvas_draw_str(canvas, 2, 45, "Pair; pick GTV+name");
     } else {
         remote_button(canvas, 23, 16, InputKeyUp, screen.held & (1 << InputKeyUp));
         remote_button(canvas, 2, 29, InputKeyLeft, screen.held & (1 << InputKeyLeft));
@@ -267,8 +366,8 @@ static bool remote_connected(Remote* app) {
     return connected && app->profile;
 }
 
-static void remote_report(Remote* app, InputKey key, bool down) {
-    uint16_t code;
+static void remote_report(InputKey key, bool down) {
+    uint8_t code;
     switch(key) {
     case InputKeyUp:
         code = HID_KEYBOARD_UP_ARROW;
@@ -283,26 +382,18 @@ static void remote_report(Remote* app, InputKey key, bool down) {
         code = HID_KEYBOARD_RIGHT_ARROW;
         break;
     case InputKeyOk:
-        if(down) {
-            ble_profile_hid_consumer_key_press(app->profile, HID_CONSUMER_MENU_PICK);
-        } else {
-            ble_profile_hid_consumer_key_release(app->profile, HID_CONSUMER_MENU_PICK);
-        }
+        remote_hid_consumer(down ? HID_CONSUMER_MENU_PICK : 0);
         return;
     default:
         return;
     }
-    if(down) {
-        ble_profile_hid_kb_press(app->profile, code);
-    } else {
-        ble_profile_hid_kb_release(app->profile, code);
-    }
+    remote_hid_key(code, down);
 }
 
 static void remote_set_held(Remote* app, InputKey key, bool down) {
     const uint8_t bit = 1 << key;
     if(down == ((app->screen.held & bit) != 0)) return;
-    remote_report(app, key, down);
+    remote_report(key, down);
     furi_mutex_acquire(app->lock, FuriWaitForever);
     app->screen.held ^= bit;
     furi_mutex_release(app->lock);
@@ -332,9 +423,9 @@ static void remote_check_held(Remote* app) {
 static bool remote_consumer(Remote* app, uint16_t code) {
     if(!remote_connected(app)) return false;
     remote_release_held(app);
-    ble_profile_hid_consumer_key_press(app->profile, code);
+    remote_hid_consumer(code);
     furi_delay_ms(code == HID_CONSUMER_POWER ? POWER_PULSE_MS : PULSE_MS);
-    ble_profile_hid_consumer_key_release_all(app->profile);
+    remote_hid_consumer(0);
     return true;
 }
 
@@ -487,9 +578,7 @@ static bool remote_beacon_setup(void) {
         .adv_power_level = GapAdvPowerLevel_0dBm,
         .address_type = GapAddressTypePublic,
     };
-    /* Same derivation as ble_profile_hid_get_config() with no params. */
-    memcpy(config.address, furi_hal_version_get_ble_mac(), sizeof(config.address));
-    config.address[2]++;
+    memcpy(config.address, remote_address, sizeof(config.address));
 
     uint8_t data[EXTRA_BEACON_MAX_DATA_SIZE];
     uint8_t len = 0;
@@ -505,19 +594,12 @@ static bool remote_beacon_setup(void) {
     data[len++] = HID_SERVICE_UUID & 0xFF;
     data[len++] = HID_SERVICE_UUID >> 8;
 
-    /* Complete local name, matching the HID profile's "Control <name>". */
-    char name[EXTRA_BEACON_MAX_DATA_SIZE];
-    if(remote_name[0]) {
-        strlcpy(name, remote_name, sizeof(name));
-    } else {
-        snprintf(name, sizeof(name), "Control %s", furi_hal_version_get_name_ptr());
-    }
-    size_t name_len = strlen(name);
+    size_t name_len = strlen(remote_name);
     const size_t room = sizeof(data) - len - 2;
     if(name_len > room) name_len = room;
     data[len++] = name_len + 1;
-    data[len++] = name_len == strlen(name) ? 0x09 : 0x08;
-    memcpy(&data[len], name, name_len);
+    data[len++] = name_len == strlen(remote_name) ? 0x09 : 0x08;
+    memcpy(&data[len], remote_name, name_len);
     len += name_len;
 
     if(!furi_hal_bt_extra_beacon_set_config(&config)) {
@@ -567,7 +649,7 @@ int32_t google_tv_remote_app(void* context) {
     remote_name_load(storage);
     furi_record_close(RECORD_STORAGE);
     bt_keys_storage_set_storage_path(app->bt, REMOTE_BOND_PATH);
-    app->profile = bt_profile_start(app->bt, &remote_profile, NULL);
+    app->profile = bt_profile_start(app->bt, &remote_profile, (void*)&remote_params);
     if(app->profile) {
         bt_set_status_changed_callback(app->bt, remote_bt_status, app);
         furi_hal_bt_start_advertising();
@@ -593,10 +675,7 @@ int32_t google_tv_remote_app(void* context) {
     if(app->beacon_on) furi_hal_bt_extra_beacon_stop();
 
     bt_set_status_changed_callback(app->bt, NULL, NULL);
-    if(app->profile) {
-        ble_profile_hid_kb_release_all(app->profile);
-        ble_profile_hid_consumer_key_release_all(app->profile);
-    }
+    if(app->profile) remote_hid_release_all();
     bt_disconnect(app->bt);
     furi_delay_ms(200);
     bt_keys_storage_set_default_path(app->bt);
