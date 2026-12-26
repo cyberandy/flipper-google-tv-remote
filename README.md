@@ -13,26 +13,30 @@ Independent project, not affiliated with Google, Epson or Flipper Devices.
 1. Build it (see below) or download `google_tv_remote.fap` from the GitHub Actions artifacts.
 2. Copy it to `SD Card/apps/Bluetooth/` with qFlipper.
 3. On the Flipper, open **Apps > Bluetooth > Google TV**.
-4. On Google TV, open **Settings > Remotes & Accessories > Pair remote or accessory** and choose `Control <your Flipper name>`.
+4. On Google TV, open **Settings > Remotes & Accessories > Pair remote or accessory** and choose `GTV <your Flipper name>`.
 5. Confirm the pairing code if asked.
 
 **Bluetooth must be on** in the Flipper's Settings > Bluetooth, or the Flipper will not advertise. On the Chromecast pairing screen, ignore the "hold Back and Home" hint, which is for Google's own remote. The Flipper appears in the list of found devices on that same screen.
 
-The app shares the official Bluetooth Remote app's pairing store, so an existing pairing is reused.
+The app has its own Bluetooth address and pairing, separate from the official Bluetooth Remote app. Google TV can be paired with both and shows them as two devices.
+
+**Updating from an older version:** pair once more. Older versions used the pairing of the official Bluetooth Remote app. You can keep that one (`Control <your Flipper name>`) to use its keyboard and mouse on the TV, or remove it.
 
 ## Custom Bluetooth name
 
-By default the Flipper shows up as `Control <flipper name>`. To use another name, put one line of up to 16 characters in `SD Card/apps_data/google_tv_remote/name.txt`, for example `AndyFlip`. The Bluetooth address stays the same, so an existing pairing keeps working. Google TV may show the old name until you pair again.
+By default the Flipper shows up as `GTV <flipper name>`. To use another name, put one line of up to 16 characters in `SD Card/apps_data/google_tv_remote/name.txt`, for example `AndyFlip`. The Bluetooth address stays the same, so an existing pairing keeps working. Google TV may show the old name until you pair again.
 
 ## Controls
 
 | Flipper button | Action |
 | --- | --- |
-| Arrows | D-pad; hold to repeat |
-| OK | Select |
+| Arrows | D-pad, down on the TV for as long as you hold them |
+| OK | Select; hold for a long press |
 | Back | Back |
-| Hold OK | Actions menu |
-| Hold Back | Exit app |
+| Hold Back | Actions menu |
+| Hold Back in the menu | Exit app |
+
+Arrows and OK are sent as real key-down and key-up reports, so Android handles key repeat and long presses as it does with Google's own remote. Browsers with an on-screen cursor need this: their cursor speeds up only while an arrow stays down, and a long press of OK opens their scroll mode or cursor menu.
 
 Actions menu:
 
@@ -47,6 +51,7 @@ Actions menu:
 | Projector off (IR) | Epson power twice, 1.5 s apart, to answer the projector's "Power off?" prompt |
 | Google TV power | BLE HID consumer power |
 | Back to remote | Closes the menu |
+| Exit app | Closes the app |
 
 The projector actions work even when Bluetooth is not connected.
 
@@ -54,7 +59,8 @@ The projector actions work even when Bluetooth is not connected.
 
 | Google remote button | Flipper app |
 | --- | --- |
-| D-pad, select | Arrows, OK |
+| D-pad, select | Arrows, OK (consumer Menu Pick, which Android maps to `DPAD_CENTER`) |
+| Hold select | Hold OK |
 | Back, Home | Back, menu Home |
 | Assistant | menu Search / Assistant |
 | Mute, side volume | menu Mute, Volume, or Left/Right in the menu |
@@ -67,6 +73,12 @@ Google TV only lists Bluetooth accessories whose device class is a keyboard, rem
 
 This app starts the firmware's extra beacon from the same Bluetooth address, advertising Appearance = keyboard. The beacon runs only while the app waits for a connection.
 
+## Why videos keep playing
+
+When a full keyboard connects or disconnects, Android restarts every app that is not prepared for it, and a video on a web page starts from the beginning. Android calls a device a full keyboard if it has a Q key. The firmware's HID profile announces all keys and a mouse, so this app brings its own key list with only the arrows and media keys.
+
+The official Bluetooth Remote app still announces everything, so opening or closing that one can restart a video.
+
 ## Tested with
 
 Tested on 26 September 2026 with a Flipper Zero on official firmware 1.4.3, a Chromecast with Google TV (HD) and an Epson projector.
@@ -76,6 +88,9 @@ Tested on 26 September 2026 with a Flipper Zero on official firmware 1.4.3, a Ch
 | Pairing with the Chromecast, including the code confirmation | Works |
 | Automatic reconnect after restarting or updating the app | Works |
 | D-pad and select | Works |
+| Holding arrows to scroll and holding OK for scroll mode in a TV browser (24 December 2026, firmware 1.5.1) | Works |
+| Video in a TV browser keeps playing when the app opens or closes (25 December 2026, firmware 1.5.1) | Works |
+| Paired next to the official Bluetooth Remote app on the same TV (25 December 2026, firmware 1.5.1) | Works |
 | Projector on and Projector off over infrared | Works |
 | Home, volume, mute, play/pause, search, Google TV power | Not yet confirmed |
 
